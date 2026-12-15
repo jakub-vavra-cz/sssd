@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 import time
 from datetime import datetime, timedelta
+from unittest import mock
 
 import pytest
 from sssd_test_framework.roles.ad import AD
@@ -17,6 +18,78 @@ from sssd_test_framework.roles.generic import GenericADProvider, GenericProvider
 from sssd_test_framework.roles.ldap import LDAP
 from sssd_test_framework.roles.samba import Samba
 from sssd_test_framework.topology import KnownTopology, KnownTopologyGroup
+
+
+def journal_cursor(client: Client) -> str:
+    """
+    Read the current journald cursor on the client.
+
+    A journal cursor is a monotonic position in the journal, immune to clock steps: on
+    hosts where the clock is stepped by hours during the test run, any wall-clock window
+    (journald.clear(), journalctl(current=True)) is meaningless and may return entries
+    from previous tests. Pass the returned cursor to journalctl(current=False,
+    args=["--after-cursor", cursor]) to read only entries that were written after this
+    call.
+
+    :param client: Client host with journald utility.
+    :type client: Client
+    :return: Current journal cursor (e.g. "s=...;i=...;b=...;m=...;t=...;x=...").
+    :rtype: str
+    """
+    # journalctl's -n/--lines takes an optional argument: only the attached form
+    # "--lines=1" is guaranteed to bind the value on every journalctl. The
+    # journalctl(lines=1) keyword emits two tokens ("--lines 1"), which getopt-based
+    # journalctl (e.g. RHEL 10's) does not bind: "1" is parsed as a match filter,
+    # so no entry and no "-- cursor:" line is printed.
+    result = client.journald.journalctl(output="json", current=False, args=["--lines=1", "--show-cursor"])
+    match = re.search(r"^-- cursor: (.+)$", result.stdout, re.MULTILINE)
+    if match is None:
+        raise RuntimeError(
+            f"Unable to read journal cursor: rc={result.rc}, stdout={result.stdout!r}, stderr={result.stderr!r}"
+        )
+    return match.group(1)
+
+
+@pytest.mark.importance("critical")
+def test_sudo__journal_cursor_binds_lines_option():
+    """
+    :title: journal_cursor() passes --lines=1 to journalctl as a single attached token
+    :description:
+        journalctl's -n/--lines takes an optional argument: only the attached form
+        "--lines=1" is guaranteed to bind the value on every journalctl. Passing
+        the line limit through the journalctl(lines=1) keyword emits two argv
+        tokens ("--lines 1"), which getopt-based journalctl (e.g. RHEL 10's)
+        does not bind: "1" is parsed as a match filter, no entry and no
+        "-- cursor:" line is printed, and journal_cursor() would raise. This is
+        a hostless unit test of the helper, no test host is needed.
+    :setup:
+        1. No setup, the test does not use any test host
+    :steps:
+        1. Call journal_cursor() with a client whose journald utility is mocked
+           to return a valid cursor
+        2. Inspect the arguments that journal_cursor() passed to
+           client.journald.journalctl()
+    :expectedresults:
+        1. The journal cursor is returned
+        2. The line limit is passed as the single attached token "--lines=1" in
+           args, the lines keyword is not used and "--show-cursor" is passed
+    :customerscenario: False
+    """
+    client = mock.MagicMock()
+    client.journald.journalctl.return_value.stdout = (
+        '{"MESSAGE":"Starting up"}\n-- cursor: s=c0;i=1;b=b0;m=m0;t=t0;x=x0\n'
+    )
+
+    assert journal_cursor(client) == "s=c0;i=1;b=b0;m=m0;t=t0;x=x0"
+
+    kwargs = client.journald.journalctl.call_args.kwargs
+    assert kwargs.get("lines") is None, (
+        "journal_cursor() must not use the journalctl(lines=...) keyword: "
+        "it is built as two tokens ('--lines 1') and journalctl parses '1' as a match filter"
+    )
+    assert "--lines=1" in kwargs["args"], "journal_cursor() must pass '--lines=1' as one attached token"
+    assert "--lines" not in kwargs["args"], "journal_cursor() must not pass a detached '--lines' token"
+    assert "--show-cursor" in kwargs["args"], "journal_cursor() must request the journal cursor"
 
 
 @pytest.mark.importance("critical")
@@ -667,21 +740,25 @@ def test_sudo__ldap_sudo_provider_disabled_not_emits_warning(client: Client, lda
         SSSD should not emit security warnings.
     :setup:
         1. Add a user to the ldap
-        2. Disable sudo provider
-        3. Start SSSD
-        4. Resolve the user to trigger LDAP connection
+        2. Read the journal cursor to scope the journal read (the client clock is unstable,
+           a wall-clock window would contain entries from previous tests)
+        3. Disable sudo provider
+        4. Start SSSD
+        5. Resolve the user to trigger LDAP connection
     :steps:
         1. Resolve "user-1" to trigger LDAP connection
         2. Check the domain log does not contain the security warning
-        3. Check the system journal does not contain the security warning
+        3. Check the system journal (entries written after the journal cursor) contains
+           entries from this test run but not the security warning
     :expectedresults:
         1. User is resolved successfully
         2. Domain log not contains the security warning about the missing ldap_sudo_search_base
-        3. Journal not contains an ALERT-level message about the missing ldap_sudo_search_base
+        3. Journal contains entries from this test run (SSSD startup messages) and not
+           contains an ALERT-level message about the missing ldap_sudo_search_base
     :customerscenario: True
     """
     ldap.user("user-1").add()
-    client.journald.clear()
+    cursor = journal_cursor(client)
     client.sssd.domain["sudo_provider"] = "none"
     client.sssd.start()
     result = client.tools.id("user-1")
@@ -694,11 +771,14 @@ def test_sudo__ldap_sudo_provider_disabled_not_emits_warning(client: Client, lda
     assert (
         "SSSD will search the entire directory tree" not in log
     ), "Domain log must not contain directory tree warning when sudo provider is disabled"
+    # Read only entries written after the cursor (see journal_cursor()) to avoid the unstable wall clock.
     # Avoid journald.is_match(): journalctl exits 0 on "-- No entries --", which is_match treats as a hit.
     journal = client.journald.journalctl(
-        grep=r"`ldap_sudo_search_base` is not set.*SSSD will search the entire directory tree",
         unit="sssd",
+        current=False,
+        args=["--after-cursor", cursor],
     )
+    assert "Starting up" in journal.stdout, "Journal does not contain this test run, the cursor window is broken!"
     assert (
         "`ldap_sudo_search_base` is not set" not in journal.stdout
     ), "Journal must not contain alert when sudo_provider is disabled"
@@ -720,13 +800,19 @@ def test_sudo__search_base_set_by_provider_no_warning(client: Client, provider: 
         2. Create sudorule to allow "user-1" run "/bin/ls" on all hosts
         3. Enable SSSD sudo responder
         4. Set ldap_sudo_search_base explicitly for LDAP provider (IPA sets it automatically)
-        5. Start SSSD
+        5. Read the journal cursor to scope the journal read (the client clock is unstable,
+           a wall-clock window would contain entries from previous tests)
+        6. Start SSSD
     :steps:
         1. List sudo rules for "user-1" to trigger sudo operations
-        2. Read the SSSD domain debug log and check the system journal
+        2. Read the SSSD domain debug log
+        3. Check the system journal (entries written after the journal cursor) contains
+           entries from this test run but not the search base warning
     :expectedresults:
         1. Sudo rules are retrieved successfully
-        2. Neither the domain log nor the journal contains the search base warning
+        2. The domain log does not contain the search base warning
+        3. The journal contains entries from this test run (SSSD startup messages) and does
+           not contain the search base warning
     :customerscenario: True
     """
     u = provider.user("user-1").add()
@@ -735,6 +821,7 @@ def test_sudo__search_base_set_by_provider_no_warning(client: Client, provider: 
     client.sssd.common.sudo()
     if isinstance(provider, LDAP):
         client.sssd.domain["ldap_sudo_search_base"] = provider.ldap.naming_context
+    cursor = journal_cursor(client)
     client.sssd.start()
 
     assert client.auth.sudo.list("user-1", "Secret123", expected=["(root) /bin/ls"]), "Sudo list failed!"
@@ -744,11 +831,14 @@ def test_sudo__search_base_set_by_provider_no_warning(client: Client, provider: 
         "`ldap_sudo_search_base` is not set" not in log
     ), "Domain log must not contain search base warning when provider sets it!"
 
+    # Read only entries written after the cursor (see journal_cursor()) to avoid the unstable wall clock.
     # Avoid journald.is_match(): journalctl exits 0 on "-- No entries --", which is_match treats as a hit.
     journal = client.journald.journalctl(
-        grep=r"`ldap_sudo_search_base` is not set",
         unit="sssd",
+        current=False,
+        args=["--after-cursor", cursor],
     )
+    assert "Starting up" in journal.stdout, "Journal does not contain this test run, the cursor window is broken!"
     assert (
         "`ldap_sudo_search_base` is not set" not in journal.stdout
     ), "Journal must not contain search base alert when provider sets it!"
